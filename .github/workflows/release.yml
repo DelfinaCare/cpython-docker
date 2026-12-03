@@ -9,18 +9,19 @@
 #            this commit, named v<UTC date> (e.g. v2026.10.29), or
 #            v2026.10.29-1, -2, ... if that day already has a release
 #   plan     reads the CPython versions and platforms from docker-bake.hcl
-#   build    one job per CPython version x platform, each on a native runner
-#            (no QEMU): build the release image with no cache and the -shell
-#            image on top of it, push both by digest to the staging package,
-#            test, SBOM
-#   merge    one job per CPython version x variant: combine the per-platform
-#            images into one multi-arch image in the staging package, tagged
-#            3.14.10-<release> (or 3.14.10-shell-<release>)
+#   build    one job per CPython version x build (default or free-threaded)
+#            x platform, each on a native runner (no QEMU): build the release
+#            image with no cache and the -shell image on top of it, push both
+#            by digest to the staging package, test, SBOM
+#   merge    one job per CPython version x build x variant: combine the
+#            per-platform images into one multi-arch image in the staging
+#            package, tagged 3.14.10-<release> (or 3.14.10-shell-<release>,
+#            3.14.10-ft-<release>, 3.14.10-ft-shell-<release>)
 #   release  copy every image from staging to the real package, fill the
 #            draft release with the SBOMs and publish it, which creates the
 #            git tag
-#   promote  move 3.14.10 and 3.14 (and their -shell tags) to the published
-#            release's images
+#   promote  move 3.14.10 and 3.14 (and their -shell, -ft and -ft-shell
+#            tags) to the published release's images
 #
 # Images are built into a staging package (<image>-staging) and only copied
 # to the real one, with the same digests, once every image has built and
@@ -160,7 +161,7 @@ jobs:
   build:
     needs: [prepare, plan]
     if: needs.prepare.outputs.skip == 'false'
-    name: build ${{ matrix.version }} ${{ matrix.platform }}
+    name: build ${{ matrix.version }}${{ matrix.flavor }} ${{ matrix.platform }}
     runs-on: ${{ matrix.runner }}
     permissions:
       contents: read
@@ -197,6 +198,7 @@ jobs:
           build-args: |
             PYTHON_VERSION=${{ matrix.version }}
             PYTHON_SHA256=${{ matrix.sha256 }}
+            PYTHON_FREETHREADED=${{ matrix.freethreaded }}
             SOURCE_REPOSITORY=${{ github.server_url }}/${{ github.repository }}
             SOURCE_REVISION=${{ github.sha }}
           no-cache: true
@@ -204,9 +206,9 @@ jobs:
           labels: |
             org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
             org.opencontainers.image.revision=${{ github.sha }}
-            org.opencontainers.image.version=${{ matrix.version }}
+            org.opencontainers.image.version=${{ matrix.version }}${{ matrix.flavor }}
             org.opencontainers.image.title=python
-            org.opencontainers.image.description=CPython ${{ matrix.version }} and its C libraries built from source on distroless
+            org.opencontainers.image.description=CPython ${{ matrix.version }}${{ matrix.freethreaded == 'true' && ' (free-threaded)' || '' }} and its C libraries built from source on distroless
           provenance: mode=max
           sbom: true
           outputs: type=image,name=${{ env.STAGING }},push-by-digest=true,name-canonical=true,push=true
@@ -227,14 +229,15 @@ jobs:
           build-args: |
             PYTHON_VERSION=${{ matrix.version }}
             PYTHON_SHA256=${{ matrix.sha256 }}
+            PYTHON_FREETHREADED=${{ matrix.freethreaded }}
             SOURCE_REPOSITORY=${{ github.server_url }}/${{ github.repository }}
             SOURCE_REVISION=${{ github.sha }}
           labels: |
             org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
             org.opencontainers.image.revision=${{ github.sha }}
-            org.opencontainers.image.version=${{ matrix.version }}-shell
+            org.opencontainers.image.version=${{ matrix.version }}${{ matrix.flavor }}-shell
             org.opencontainers.image.title=python
-            org.opencontainers.image.description=CPython ${{ matrix.version }} and its C libraries built from source on distroless, with /bin/sh (dash)
+            org.opencontainers.image.description=CPython ${{ matrix.version }}${{ matrix.freethreaded == 'true' && ' (free-threaded)' || '' }} and its C libraries built from source on distroless, with /bin/sh (dash)
           provenance: mode=max
           sbom: true
           outputs: type=image,name=${{ env.STAGING }},push-by-digest=true,name-canonical=true,push=true
@@ -273,6 +276,7 @@ jobs:
           build-args: |
             PYTHON_VERSION=${{ matrix.version }}
             PYTHON_SHA256=${{ matrix.sha256 }}
+            PYTHON_FREETHREADED=${{ matrix.freethreaded }}
             RUNTIME_VARIANT=release
             SOURCE_REPOSITORY=${{ github.server_url }}/${{ github.repository }}
             SOURCE_REVISION=${{ github.sha }}
@@ -287,6 +291,7 @@ jobs:
           build-args: |
             PYTHON_VERSION=${{ matrix.version }}
             PYTHON_SHA256=${{ matrix.sha256 }}
+            PYTHON_FREETHREADED=${{ matrix.freethreaded }}
             RUNTIME_VARIANT=shell
             SOURCE_REPOSITORY=${{ github.server_url }}/${{ github.repository }}
             SOURCE_REVISION=${{ github.sha }}
@@ -305,7 +310,7 @@ jobs:
           RELEASE: ${{ steps.push-release.outputs.digest }}
           SHELL_IMAGE: ${{ steps.push-shell.outputs.digest }}
           PLATFORM: ${{ matrix.platform }}
-          NAME: python-${{ matrix.version }}
+          NAME: python-${{ matrix.version }}${{ matrix.flavor }}
           ARCH: ${{ matrix.arch }}
         run: |
           mkdir -p sbom
@@ -328,21 +333,21 @@ jobs:
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: digests-release-${{ matrix.minor }}-${{ matrix.arch }}
+          name: digests-${{ matrix.build }}-release-${{ matrix.minor }}-${{ matrix.arch }}
           path: digests/release/*
           if-no-files-found: error
           retention-days: 7
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: digests-shell-${{ matrix.minor }}-${{ matrix.arch }}
+          name: digests-${{ matrix.build }}-shell-${{ matrix.minor }}-${{ matrix.arch }}
           path: digests/shell/*
           if-no-files-found: error
           retention-days: 7
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: sbom-${{ matrix.minor }}-${{ matrix.arch }}
+          name: sbom-${{ matrix.build }}-${{ matrix.minor }}-${{ matrix.arch }}
           path: sbom/*
           if-no-files-found: error
           retention-days: 7
@@ -367,7 +372,7 @@ jobs:
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          pattern: digests-${{ matrix.python.variant }}-${{ matrix.python.minor }}-*
+          pattern: digests-${{ matrix.python.build }}-${{ matrix.python.variant }}-${{ matrix.python.minor }}-*
           path: digests
           merge-multiple: true
 
@@ -380,10 +385,11 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
 
       # In the staging package, tagged with only the release's own tag,
-      # 3.14.10-<release> (e.g. 3.14.10-2026.10.29); the shell variant (with
-      # /bin/sh) adds -shell to the version part: 3.14.10-shell-2026.10.29.
-      # `release` copies it to the real package under the same tag, and
-      # `promote` moves 3.14.10 and 3.14 (and 3.14.10-shell, 3.14-shell).
+      # 3.14.10-<release> (e.g. 3.14.10-2026.10.29); the free-threaded build
+      # adds -ft and the shell variant (with /bin/sh) adds -shell to the
+      # version part: 3.14.10-ft-shell-2026.10.29. `release` copies it to the
+      # real package under the same tag, and `promote` moves 3.14.10 and 3.14
+      # (and 3.14.10-ft-shell, 3.14-ft-shell, ...).
       - name: Create multi-arch image and tag
         working-directory: digests
         env:
@@ -472,7 +478,7 @@ jobs:
             echo
             echo "## Assets"
             echo
-            echo "- \`python-<version>[-shell]-<arch>.spdx.json\` / \`.cdx.json\`: SBOM of each image, from Syft, including the per-library SBOMs embedded in the image."
+            echo "- \`python-<version>[-ft][-shell]-<arch>.spdx.json\` / \`.cdx.json\`: SBOM of each image (\`-ft\`: free-threaded build), from Syft, including the per-library SBOMs embedded in the image."
             echo "- \`*.openvex.json\`: VEX statements for CVEs that don't apply to these builds; pass them to Grype with \`--vex\`."
             echo "- \`SHA256SUMS\`: checksums of the assets above."
           } > notes.md
@@ -486,7 +492,7 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      # Each index/ file is "<image>:<version>[-shell]-<release>@<digest>",
+      # Each index/ file is "<image>:<version>[-ft][-shell]-<release>@<digest>",
       # where the digest is the staging image's. With a single multi-arch
       # source and no annotations, imagetools copies the index (and every
       # image and attestation it lists) as is, so the digest stays the same,
@@ -548,9 +554,10 @@ jobs:
             echo "::warning::${TAG} isn't immutable; turn on release immutability in the repository's settings"
           fi
 
-  # Points the tags that move (3.14.10 and 3.14, and their -shell tags) at
-  # the published release's images. Also runs when the commit was already
-  # released, so tags left behind by a failure here are fixed by the next run.
+  # Points the tags that move (3.14.10 and 3.14, and their -shell, -ft and
+  # -ft-shell tags) at the published release's images. Also runs when the
+  # commit was already released, so tags left behind by a failure here are
+  # fixed by the next run.
   promote:
     needs: [prepare, plan, release]
     if: >-
