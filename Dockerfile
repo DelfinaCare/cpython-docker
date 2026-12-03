@@ -10,7 +10,8 @@
 # that link against it, and the final CPython stage; every other stage and
 # every other layer of the runtime image stays cached.
 #
-# Supported: CPython 3.14 and newer, linux/amd64 and linux/arm64.
+# Supported: CPython 3.14 and newer, linux/amd64 and linux/arm64, each as the
+# default (GIL) build or the free-threaded build (PYTHON_FREETHREADED=true).
 # Not included: Tcl/Tk (tkinter, IDLE, turtle), _ios_support and the CPython
 # test suite.
 # =============================================================================
@@ -53,7 +54,12 @@ ARG PYTHON_SHA256=de414a57119abef52784d8993e341d53aed635fc2b05c2607d9f98a2c5b720
 # PGO + LTO. Builds take several times longer, but the interpreter is ~10-20%
 # faster. Set to "false" for quick iteration.
 ARG PYTHON_OPTIMIZE=true
-# Extra ./configure flags, e.g. "--disable-gil" for a free-threaded build.
+# "true" builds the free-threaded interpreter (PEP 703, ./configure
+# --disable-gil): python3.14t, ABI flag "t", stdlib in lib/python3.14t. Only
+# the CPython stage (and pip, which sits on it) differs; every C library
+# stage is shared with the default build.
+ARG PYTHON_FREETHREADED=false
+# Extra ./configure flags.
 ARG PYTHON_CONFIGURE_EXTRA=""
 
 # ---- pip (installed from the wheel, independent of the CPython build) -------
@@ -590,6 +596,7 @@ COPY --from=gdbm      /out/ /
 COPY --from=libuuid   /out/ /
 
 ARG PYTHON_OPTIMIZE
+ARG PYTHON_FREETHREADED
 ARG PYTHON_CONFIGURE_EXTRA
 RUN --mount=type=cache,id=ccache,target=/root/.cache/ccache <<EOF
 set -eux
@@ -598,6 +605,11 @@ opt=""
 if [ "$PYTHON_OPTIMIZE" = "true" ]; then
   opt="--enable-optimizations --with-lto"
 fi
+case "$PYTHON_FREETHREADED" in
+  true) opt="$opt --disable-gil" ;;
+  false) ;;
+  *) echo "PYTHON_FREETHREADED must be true or false, not '$PYTHON_FREETHREADED'" >&2; exit 1 ;;
+esac
 # CPython chooses its own optimization level (-O3, in OPT); the builder's -O2
 # would come later on the command line and override it.
 export CFLAGS="$(echo "$CFLAGS" | sed 's/-O2 *//')"
@@ -624,14 +636,25 @@ LD_LIBRARY_PATH=$PWD ./python -I Tools/build/check_extension_modules.py --strict
 make DESTDIR=/out install
 
 cd /out/usr/local
+pyver="${PYTHON_VERSION%.*}"
+# The free-threaded build installs python3.14t, with python3.14 as a hard
+# link to it, and its stdlib in lib/python3.14t.
+t=""
+if [ "$PYTHON_FREETHREADED" = "true" ]; then
+  t=t
+  # A symlink instead, so strip and package-metadata (below) don't split the
+  # hard link into two copies of the binary.
+  ln -sf python$pyver$t bin/python$pyver
+fi
+stdlib=lib/python$pyver$t
+test -f $stdlib/os.py
 # Drop the Tk-based front-end pieces (and anything that only makes sense with
 # Tk), plus _ios_support, which only works on Apple platforms.
-pyver="${PYTHON_VERSION%.*}"
-rm -rf lib/python$pyver/tkinter lib/python$pyver/idlelib \
-       lib/python$pyver/turtledemo lib/python$pyver/turtle.py \
-       lib/python$pyver/__pycache__/turtle.* \
-       lib/python$pyver/_ios_support.py \
-       lib/python$pyver/__pycache__/_ios_support.* \
+rm -rf $stdlib/tkinter $stdlib/idlelib \
+       $stdlib/turtledemo $stdlib/turtle.py \
+       $stdlib/__pycache__/turtle.* \
+       $stdlib/_ios_support.py \
+       $stdlib/__pycache__/_ios_support.* \
        bin/idle3*
 # Unversioned convenience names, as in the official python images.
 ln -sf python3 bin/python
@@ -876,6 +899,7 @@ ARG CACERT_DATE
 ARG X86_64_CFLAGS
 ARG X86_64_LDFLAGS
 ARG PYTHON_OPTIMIZE
+ARG PYTHON_FREETHREADED
 ARG RUNTIME_VARIANT
 COPY tests/ /tests/
 # Exec form: there is no /bin/sh in the runtime image.

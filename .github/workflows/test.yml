@@ -70,10 +70,10 @@ jobs:
 
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
-      # One GitHub Actions cache scope per CPython version and platform. Each
-      # job also reads the other versions' scopes for its platform: the
-      # dependency stages don't depend on the CPython version, so they're
-      # shared.
+      # One GitHub Actions cache scope per CPython version, build (default
+      # or -ft), platform and variant. Each job also reads the other scopes
+      # for its platform: the dependency stages depend on neither the CPython
+      # version nor the build, so they're shared.
       - name: Cache scopes
         id: cache
         env:
@@ -82,7 +82,7 @@ jobs:
         run: |
           {
             echo "from<<EOF"
-            jq -r --arg arch "$ARCH" '.[] | "type=gha,scope=\(.minor)-\($arch)-release", "type=gha,scope=\(.minor)-\($arch)-shell"' <<<"$PYTHONS"
+            jq -r --arg arch "$ARCH" '.[] | "type=gha,scope=\(.minor)\(.flavor)-\($arch)-release", "type=gha,scope=\(.minor)\(.flavor)-\($arch)-shell"' <<<"$PYTHONS"
             echo "EOF"
           } >> "$GITHUB_OUTPUT"
 
@@ -97,7 +97,8 @@ jobs:
           build-args: |
             PYTHON_VERSION=${{ matrix.version }}
             PYTHON_SHA256=${{ matrix.sha256 }}
+            PYTHON_FREETHREADED=${{ matrix.freethreaded }}
             RUNTIME_VARIANT=${{ matrix.variant }}
           cache-from: ${{ steps.cache.outputs.from }}
-          cache-to: type=gha,scope=${{ matrix.minor }}-${{ matrix.arch }}-${{ matrix.variant }},mode=max,ignore-error=true
+          cache-to: type=gha,scope=${{ matrix.minor }}${{ matrix.flavor }}-${{ matrix.arch }}-${{ matrix.variant }},mode=max,ignore-error=true
           outputs: type=cacheonly
