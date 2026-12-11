@@ -17,8 +17,8 @@ variable "IMAGE" {
 # PYTHON_VERSION / PYTHON_SHA256 defaults in the Dockerfile.
 variable "PYTHON_RELEASES" {
   default = [
-    { minor = "3.14", version = "3.14.10", sha256 = "de414a57119abef52784d8993e341d53aed635fc2b05c2607d9f98a2c5b72032" },
-    { minor = "3.15", version = "3.15.2",  sha256 = "8b5536d280142ecf6cdfe15d12a21ba1c65e300bbf7b28a8d0cdb849575797de" },
+    { minor = "3.14", version = "3.14.11", sha256 = "700b6544c39dab58dcde2d9358e77a3408995aa1bf9fa6eb51105432fe4e6335" },
+    { minor = "3.15", version = "3.15.3",  sha256 = "56662f9aa410e0477977b21dcda5f81884e5e0083c915e7259d2f4ccde4fb1a8" },
   ]
 }
 
