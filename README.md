@@ -5,7 +5,8 @@ links against** from source. Compilation happens on `debian:trixie-slim`;
 the result ships on `gcr.io/distroless/base-nossl-debian13`, which has glibc
 and a few files in `/etc`, but no shell, no package manager and no OpenSSL.
 Both bases are digest-pinned. It supports CPython 3.14 and newer, on
-`linux/amd64` and `linux/arm64`.
+`linux/amd64` and `linux/arm64`, as the default build and as the
+[free-threaded build](#free-threaded-builds) (`--disable-gil`, PEP 703).
 
 Tcl/Tk (`tkinter`, IDLE, `turtle`), `_ios_support` and the CPython test
 suite are left out.
@@ -21,8 +22,12 @@ docker buildx build -t python-from-source:3.14 .
 # All CPython versions in docker-bake.hcl, amd64 + arm64
 IMAGE=registry.example.com/python docker buildx bake --push
 
-# Smoke tests (native platform, every CPython version)
+# Smoke tests (native platform, every CPython version and build)
 docker buildx bake test
+
+# Free-threaded build (python3.14t, no GIL)
+docker buildx build --build-arg PYTHON_FREETHREADED=true -t python-from-source:3.14-ft .
+docker buildx bake python-3_14-ft
 
 # Fast iteration: skip PGO + LTO (several times faster to build, slower interpreter)
 docker buildx build --build-arg PYTHON_OPTIMIZE=false .
@@ -57,7 +62,8 @@ node).
 | Runtime base | `RUNTIME_IMAGE` (digest-pinned) | glibc (distroless)        |
 | Build base   | `BUILD_IMAGE` (digest-pinned)   | compiler toolchain; also the source of `libgcc_s`, `libstdc++`, `ldconfig` and the `C.UTF-8` locale (see below) |
 
-`PYTHON_VERSION` / `PYTHON_SHA256` select the CPython release.
+`PYTHON_VERSION` / `PYTHON_SHA256` select the CPython release, and
+`PYTHON_FREETHREADED` the default or free-threaded build.
 
 Notes:
 
@@ -280,16 +286,16 @@ Rules of thumb for each library:
 
 | Workflow | Trigger | What it does |
 |----------|---------|--------------|
-| `.github/workflows/test.yml` | pull requests, pushes to `main` | `update-deps.py --verify-pins`, then builds and tests every CPython version on every platform, with aggressive caching |
+| `.github/workflows/test.yml` | pull requests, pushes to `main` | `update-deps.py --verify-pins`, then builds and tests every CPython version and build (default and free-threaded) on every platform, with aggressive caching |
 | `.github/workflows/release.yml` | Mondays 9:02 AM Pacific, or by hand on `main` | unless `main` is already released: builds from scratch on native runners, pushes multi-arch images to GHCR, publishes a GitHub release with SBOMs |
 | `.github/workflows/cleanup.yml` | Tuesdays 9:02 AM Pacific, or by hand (dry run by default) | deletes the images of failed release attempts once they're a week old |
 | `.github/workflows/update-deps.yml` | daily, or by hand | runs the updater and opens a PR; refreshes the pinned signing keys in a separate PR |
 | `.github/dependabot.yml` | weekly | updates the actions used by the workflows |
 
 Every action is pinned to a full commit SHA, with its version in a comment;
-Dependabot updates both. The CPython versions and platforms come from the
-`python` group in `docker-bake.hcl` (`.github/scripts/plan.sh`), so adding a
-version there adds it to CI and releases.
+Dependabot updates both. The CPython versions, builds and platforms come
+from the `python` group in `docker-bake.hcl` (`.github/scripts/plan.sh`), so
+adding a version there adds it, in both builds, to CI and releases.
 
 ### Releasing
 
@@ -320,12 +326,15 @@ General > Releases). Publishing then locks the release's tag and assets:
 the tag can't be moved or deleted, and its name can't be reused. The
 `release` job warns if a release it published isn't immutable.
 
-For each CPython version in `docker-bake.hcl`, and each platform, a job on a
+For each CPython version in `docker-bake.hcl` and each platform, a job on a
 native runner (`ubuntu-24.04` for amd64, `ubuntu-24.04-arm` for arm64; no
-QEMU) does the following:
+QEMU) does the following, first for the default build and then for the
+free-threaded build:
 
-1. Builds the runtime image with `--no-cache --pull` and no cache import, and
-   pushes it **by digest only** to a staging package,
+1. Builds the runtime image with `--no-cache --pull` and no cache import
+   (the free-threaded build instead reuses the layers the default build just
+   produced in this job, and nothing else, so only its CPython and pip stages
+   are built), and pushes it **by digest only** to a staging package,
    `ghcr.io/<owner>/<repo>-staging`. It carries BuildKit provenance (`mode=max`)
    and SBOM attestations.
 2. Builds the `-shell` image in the same job, on top of the layers step 1
@@ -338,7 +347,12 @@ QEMU) does the following:
    (`+sbom-cataloger`, so the per-library SBOMs embedded in the image are
    included).
 
-Once every platform of a version has passed, `merge` combines the
+Finally it checks that the two builds' release images have the same layers
+below CPython's: every C library layer is the same blob in the default and
+`-ft` images. (The steps for one build are in
+`.github/actions/build-flavor`.)
+
+Once every platform of a version and build has passed, `merge` combines the
 per-platform images into one multi-arch image in the staging package,
 tagged with the release. Nothing reaches the real package until every
 image has passed: `release` copies them there, with the same digests, just
@@ -363,6 +377,17 @@ other layer is shared with the release image:
 | `ghcr.io/<owner>/<repo>:3.14.10-shell-2026.10.29` | this release; never reused once the release is published |
 | `ghcr.io/<owner>/<repo>:3.14.10-shell` | latest release of 3.14.10 (moves) |
 | `ghcr.io/<owner>/<repo>:3.14-shell` | latest release of 3.14 (moves) |
+
+Each version is also built [free-threaded](#free-threaded-builds), in the same
+job and on the same dependency layers, and published with `-ft` after the
+version, in both variants:
+
+| Tag | Meaning |
+|-----|---------|
+| `ghcr.io/<owner>/<repo>:3.14.10-ft-2026.10.29` | this release, free-threaded; never reused once the release is published |
+| `ghcr.io/<owner>/<repo>:3.14.10-ft`, `:3.14-ft` | latest free-threaded release of 3.14.10 / 3.14 (move) |
+| `ghcr.io/<owner>/<repo>:3.14.10-ft-shell-2026.10.29` | this release, free-threaded, with `/bin/sh` |
+| `ghcr.io/<owner>/<repo>:3.14.10-ft-shell`, `:3.14-ft-shell` | latest free-threaded `-shell` release of 3.14.10 / 3.14 (move) |
 
 The `-shell` images contain Debian's `dash` package, taken unchanged from the
 build image. It has its own CVEs, which scanners will report against these
@@ -390,23 +415,24 @@ when there's no `v2026.11.21`. Their platform images and attestations go
 too, unless a kept image still refers to them. Run by hand, it only lists
 what it would delete unless **Dry run** is unchecked.
 
-Finally, `promote` points `3.14.10` and `3.14` (and `3.14.10-shell` and
-`3.14-shell`) at the published release's images, keeping the same digest.
-It also runs when the commit was already released, so if it fails, the next
-run (at the latest, the next Monday) fixes it.
+Finally, `promote` points `3.14.10` and `3.14` (and their `-shell`, `-ft`
+and `-ft-shell` tags) at the published release's images, keeping the same
+digest. It also runs when the commit was already released, so if it fails,
+the next run (at the latest, the next Monday) fixes it.
 
 ### PR caching
 
 The Test workflow caches in the GitHub Actions cache, with one scope per
-CPython version and platform (`mode=max`, so every intermediate stage is
-cached). Each job also reads the other versions' scopes for its platform,
-because the dependency stages are shared. Pushes to `main` run it too, which
-keeps PRs warm, since a PR can read its base branch's caches. With a warm
-cache, a PR that touches nothing in the build is mostly cache hits. A
-dependency bump rebuilds that library and CPython (with PGO), as a local
-build would. The `ccache` and apt cache mounts aren't persisted between
-runs. Repositories get 10 GB of Actions cache by default, and old entries
-are evicted beyond that.
+CPython version, build, platform and variant (`mode=max`, so every
+intermediate stage is cached). Each job also reads the other scopes for its
+platform, because the dependency stages are shared by every version and
+build. Pushes to `main` run it too, which keeps PRs warm, since a PR can
+read its base branch's caches. With a warm cache, a PR that touches nothing
+in the build is mostly cache hits. A dependency bump rebuilds that library
+and CPython (with PGO, once per build), as a local build would. The
+`ccache` and apt cache mounts aren't persisted between runs. Repositories
+get 10 GB of Actions cache by default, and old entries are evicted beyond
+that; the free-threaded builds roughly double what the scopes hold.
 
 ### The updater's Python dependencies
 
@@ -485,7 +511,8 @@ can't pull the image.
 | Arg                      | Default | Meaning                                  |
 |--------------------------|---------|------------------------------------------|
 | `PYTHON_OPTIMIZE`        | `true`  | `--enable-optimizations --with-lto`      |
-| `PYTHON_CONFIGURE_EXTRA` | empty   | extra `./configure` flags, e.g. `--disable-gil` |
+| `PYTHON_FREETHREADED`    | `false` | `true`: the free-threaded build (`--disable-gil`); see [Free-threaded builds](#free-threaded-builds) |
+| `PYTHON_CONFIGURE_EXTRA` | empty   | extra `./configure` flags                |
 | `X86_64_CFLAGS`          | `-march=x86-64-v3` | extra compiler flags for linux/amd64 (all libraries and CPython) |
 | `X86_64_LDFLAGS`         | `-Wl,-z,x86-64-v3` | extra linker flags for linux/amd64; marks the required ISA level |
 
@@ -508,7 +535,11 @@ The `test` stage runs on top of the runtime image:
     curses terminfo, and pip;
   * checks that `ctypes.util.find_library()` works and that `libgcc_s` and
     `libstdc++` load, and exercises the paths where glibc uses `libgcc_s`:
-    daemon threads at interpreter exit and `faulthandler` C-stack dumps.
+    daemon threads at interpreter exit and `faulthandler` C-stack dumps;
+  * checks that the interpreter is the build `PYTHON_FREETHREADED` asked for
+    (`Py_GIL_DISABLED`, `sys.abiflags`), that `python`, `python3` and
+    `python3.X` (and `python3.Xt`) all run it, and, in the free-threaded
+    build, that the GIL is still off after importing the whole stdlib.
 
 * `tests/check_metadata.py` checks that every ELF file under `/usr/local`
   carries a package note at the pinned version, that there's one SBOM file
@@ -598,6 +629,29 @@ Rules for adding one:
   because that depends on the image's exact name.
 * Trivy also takes `--vex`, but it doesn't see the libraries built here, so
   this only matters there for statements about Debian packages.
+
+## Free-threaded builds
+
+Every version is also built with `PYTHON_FREETHREADED=true`, which configures
+CPython with `--disable-gil` (PEP 703; officially supported since 3.14, PEP
+779), and published with `-ft` in its tags (`3.14-ft`, `3.14-ft-shell`, ...).
+It's the same image otherwise: the same C libraries, the same layers for
+each of them, PGO + LTO, the same tests. Only the CPython and pip layers
+differ.
+
+* The interpreter is `python3.14t`, with `python3.14`, `python3` and `python`
+  pointing at it. Its stdlib is in `/usr/local/lib/python3.14t`, its library
+  is `libpython3.14t.so`, and `sys.abiflags` is `t`.
+* Wheels must be built for the free-threaded ABI (`cp314t`). pip picks those
+  automatically; a package that doesn't publish them is built from source,
+  which needs a compiler (not in the image).
+* Importing an extension module that doesn't declare free-threading support
+  turns the GIL back on for the whole process, with a `RuntimeWarning`.
+  `PYTHON_GIL=0` (or `-X gil=0`) keeps it off regardless; check with
+  `sys._is_gil_enabled()`.
+* Single-threaded code runs somewhat slower than on the default build.
+  Prefer the default images unless the workload uses threads for CPU-bound
+  work.
 
 ## Running on distroless
 

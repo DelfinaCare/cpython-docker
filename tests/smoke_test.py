@@ -12,6 +12,7 @@ import importlib
 import os
 import subprocess
 import sys
+import sysconfig
 import tempfile
 
 env = os.environ
@@ -26,6 +27,14 @@ def check(name, cond, detail=""):
 
 # --- Interpreter -------------------------------------------------------------
 check("python version", sys.version.split()[0] == env["PYTHON_VERSION"], sys.version)
+
+# Free-threaded (PYTHON_FREETHREADED=true, --disable-gil) or default build.
+freethreaded = env.get("PYTHON_FREETHREADED", "false") == "true"
+check("free-threaded build" if freethreaded else "default (GIL) build",
+      bool(sysconfig.get_config_var("Py_GIL_DISABLED")) == freethreaded
+      and ("t" in sys.abiflags) == freethreaded,
+      f"Py_GIL_DISABLED={sysconfig.get_config_var('Py_GIL_DISABLED')!r}, abiflags={sys.abiflags!r}")
+check("GIL disabled" if freethreaded else "GIL enabled", sys._is_gil_enabled() != freethreaded)
 
 # --- Every stdlib module imports ---------------------------------------------
 NOT_ON_LINUX = {
@@ -48,6 +57,10 @@ for name in sorted(sys.stdlib_module_names - NOT_ON_LINUX - LEFT_OUT - SIDE_EFFE
     except Exception as e:  # noqa: BLE001
         import_failures[name] = repr(e)
 check("all stdlib modules import", not import_failures, import_failures or "")
+# Importing an extension module that doesn't declare free-threading support
+# turns the GIL back on (with a RuntimeWarning). None in the stdlib may.
+if freethreaded:
+    check("GIL still disabled after importing the stdlib", not sys._is_gil_enabled())
 
 for name in LEFT_OUT:
     try:
@@ -229,6 +242,15 @@ check("pip version", r.stdout.startswith(f"pip {env['PIP_VERSION']} "), r.stdout
 
 r = subprocess.run(["python", "-c", "print('hi')"], capture_output=True, text=True)
 check("`python` alias", r.stdout == "hi\n")
+
+# python, python3 and python3.X all run the one interpreter that was built.
+pyver = "{}.{}".format(*sys.version_info[:2])
+names = ["python", "python3", f"python{pyver}"] + ([f"python{pyver}t"] if freethreaded else [])
+for name in names:
+    r = subprocess.run([name, "-c", "import sys; print(sys.abiflags)"],
+                       capture_output=True, text=True)
+    check(f"`{name}` is the {'free-threaded' if freethreaded else 'default'} build",
+          r.returncode == 0 and r.stdout == sys.abiflags + "\n", (r.stdout + r.stderr).strip())
 
 # --- Shell: only in the -shell image -----------------------------------------
 variant = env.get("RUNTIME_VARIANT", "release")

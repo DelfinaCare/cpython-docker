@@ -1,0 +1,220 @@
+# One build (default or free-threaded) of one CPython version on one
+# platform, for the Release workflow's `build` job: build the release image
+# and the -shell image on top of it, push both by digest to the staging
+# package, test both, generate their SBOMs and upload the digests and SBOMs
+# as artifacts. The caller checks out the repository, sets up Buildx, logs in
+# to GHCR and downloads Syft first.
+name: Build one CPython build
+description: Build, push by digest, test and SBOM the release and -shell images of one build
+
+inputs:
+  staging:
+    description: Staging image name (ghcr.io/<owner>/<repo>-staging)
+    required: true
+  minor:
+    description: CPython minor version, e.g. 3.14
+    required: true
+  version:
+    description: CPython version, e.g. 3.14.10
+    required: true
+  sha256:
+    description: SHA-256 of the CPython source tarball
+    required: true
+  build:
+    description: '"default" or "ft"'
+    required: true
+  freethreaded:
+    description: '"true" for the free-threaded build'
+    required: true
+  flavor:
+    description: Tag suffix of the build, "" or "-ft"
+    required: false
+    default: ""
+  platform:
+    description: e.g. linux/amd64
+    required: true
+  arch:
+    description: e.g. amd64
+    required: true
+  no-cache:
+    description: >-
+      "true" to build the release image with no cache at all; "false" to let
+      it reuse the layers already built in this job (and nothing else)
+    required: true
+  syft:
+    description: Path to the Syft binary
+    required: true
+
+outputs:
+  release:
+    description: Digest of the pushed release image
+    value: ${{ steps.push-release.outputs.digest }}
+  shell:
+    description: Digest of the pushed -shell image
+    value: ${{ steps.push-shell.outputs.digest }}
+
+runs:
+  using: composite
+  steps:
+    # Nothing is ever imported: with no-cache, the release image is built
+    # from scratch; without it, the only cache is the layers built earlier
+    # in the same job.
+    - name: Build and push release image by digest
+      id: push-release
+      uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+      with:
+        context: .
+        target: runtime
+        platforms: ${{ inputs.platform }}
+        build-args: |
+          PYTHON_VERSION=${{ inputs.version }}
+          PYTHON_SHA256=${{ inputs.sha256 }}
+          PYTHON_FREETHREADED=${{ inputs.freethreaded }}
+          SOURCE_REPOSITORY=${{ github.server_url }}/${{ github.repository }}
+          SOURCE_REVISION=${{ github.sha }}
+        no-cache: ${{ inputs.no-cache }}
+        pull: ${{ inputs.no-cache }}
+        labels: |
+          org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+          org.opencontainers.image.revision=${{ github.sha }}
+          org.opencontainers.image.version=${{ inputs.version }}${{ inputs.flavor }}
+          org.opencontainers.image.title=python
+          org.opencontainers.image.description=CPython ${{ inputs.version }}${{ inputs.freethreaded == 'true' && ' (free-threaded)' || '' }} and its C libraries built from source on distroless
+        provenance: mode=max
+        sbom: true
+        outputs: type=image,name=${{ inputs.staging }},push-by-digest=true,name-canonical=true,push=true
+
+    # The -shell image is the release image plus one layer with /bin/sh.
+    # It's built without no-cache, so every layer below that one is the
+    # release image's, exactly as just pushed (the build isn't bit-for-bit
+    # reproducible, so a separate build would differ).
+    - name: Build and push -shell image by digest
+      id: push-shell
+      uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+      with:
+        context: .
+        target: runtime-shell
+        platforms: ${{ inputs.platform }}
+        build-args: |
+          PYTHON_VERSION=${{ inputs.version }}
+          PYTHON_SHA256=${{ inputs.sha256 }}
+          PYTHON_FREETHREADED=${{ inputs.freethreaded }}
+          SOURCE_REPOSITORY=${{ github.server_url }}/${{ github.repository }}
+          SOURCE_REVISION=${{ github.sha }}
+        labels: |
+          org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+          org.opencontainers.image.revision=${{ github.sha }}
+          org.opencontainers.image.version=${{ inputs.version }}${{ inputs.flavor }}-shell
+          org.opencontainers.image.title=python
+          org.opencontainers.image.description=CPython ${{ inputs.version }}${{ inputs.freethreaded == 'true' && ' (free-threaded)' || '' }} and its C libraries built from source on distroless, with /bin/sh (dash)
+        provenance: mode=max
+        sbom: true
+        outputs: type=image,name=${{ inputs.staging }},push-by-digest=true,name-canonical=true,push=true
+
+    # Fails the release if the -shell image isn't the release image plus
+    # exactly one layer.
+    - name: Check the -shell image extends the release image
+      shell: bash
+      env:
+        STAGING: ${{ inputs.staging }}
+        RELEASE: ${{ steps.push-release.outputs.digest }}
+        SHELL_IMAGE: ${{ steps.push-shell.outputs.digest }}
+        PLATFORM: ${{ inputs.platform }}
+      run: |
+        layers() {
+          bash "$GITHUB_ACTION_PATH/../../scripts/layers.sh" "${STAGING}@$1" "$PLATFORM"
+        }
+        release=$(layers "$RELEASE")
+        shell=$(layers "$SHELL_IMAGE")
+        echo "release: $release"
+        echo "shell:   $shell"
+        jq -en --argjson r "$release" --argjson s "$shell" \
+          '($r | length) > 0 and ($s | length) == ($r | length) + 1 and $s[:($r | length)] == $r'
+
+    # Run the test stage on top of each image just built. The only cache
+    # they can use is the layers produced in this job, so they test exactly
+    # what was pushed.
+    - name: Test release image
+      uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+      with:
+        context: .
+        target: test
+        platforms: ${{ inputs.platform }}
+        build-args: |
+          PYTHON_VERSION=${{ inputs.version }}
+          PYTHON_SHA256=${{ inputs.sha256 }}
+          PYTHON_FREETHREADED=${{ inputs.freethreaded }}
+          RUNTIME_VARIANT=release
+          SOURCE_REPOSITORY=${{ github.server_url }}/${{ github.repository }}
+          SOURCE_REVISION=${{ github.sha }}
+        outputs: type=cacheonly
+
+    - name: Test -shell image
+      uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+      with:
+        context: .
+        target: test
+        platforms: ${{ inputs.platform }}
+        build-args: |
+          PYTHON_VERSION=${{ inputs.version }}
+          PYTHON_SHA256=${{ inputs.sha256 }}
+          PYTHON_FREETHREADED=${{ inputs.freethreaded }}
+          RUNTIME_VARIANT=shell
+          SOURCE_REPOSITORY=${{ github.server_url }}/${{ github.repository }}
+          SOURCE_REVISION=${{ github.sha }}
+        outputs: type=cacheonly
+
+    # +sbom-cataloger also reads the per-library SBOMs embedded in the
+    # image (/usr/local/share/sbom), which carry each library's exact CPE.
+    - name: SBOMs
+      shell: bash
+      env:
+        SYFT: ${{ inputs.syft }}
+        STAGING: ${{ inputs.staging }}
+        RELEASE: ${{ steps.push-release.outputs.digest }}
+        SHELL_IMAGE: ${{ steps.push-shell.outputs.digest }}
+        PLATFORM: ${{ inputs.platform }}
+        NAME: python-${{ inputs.version }}${{ inputs.flavor }}
+        ARCH: ${{ inputs.arch }}
+        DIR: sbom-${{ inputs.build }}
+      run: |
+        mkdir -p "$DIR"
+        scan() {  # scan DIGEST OUTPUT-NAME
+          "$SYFT" scan "registry:${STAGING}@$1" --platform "$PLATFORM" \
+            --select-catalogers +sbom-cataloger \
+            -o "spdx-json=${DIR}/$2.spdx.json" \
+            -o "cyclonedx-json=${DIR}/$2.cdx.json"
+        }
+        scan "$RELEASE" "${NAME}-${ARCH}"
+        scan "$SHELL_IMAGE" "${NAME}-shell-${ARCH}"
+
+    - name: Record digests
+      shell: bash
+      env:
+        RELEASE: ${{ steps.push-release.outputs.digest }}
+        SHELL_IMAGE: ${{ steps.push-shell.outputs.digest }}
+        DIR: digests-${{ inputs.build }}
+      run: |
+        mkdir -p "$DIR/release" "$DIR/shell"
+        touch "$DIR/release/${RELEASE#sha256:}" "$DIR/shell/${SHELL_IMAGE#sha256:}"
+
+    - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      with:
+        name: digests-${{ inputs.build }}-release-${{ inputs.minor }}-${{ inputs.arch }}
+        path: digests-${{ inputs.build }}/release/*
+        if-no-files-found: error
+        retention-days: 7
+
+    - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      with:
+        name: digests-${{ inputs.build }}-shell-${{ inputs.minor }}-${{ inputs.arch }}
+        path: digests-${{ inputs.build }}/shell/*
+        if-no-files-found: error
+        retention-days: 7
+
+    - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      with:
+        name: sbom-${{ inputs.build }}-${{ inputs.minor }}-${{ inputs.arch }}
+        path: sbom-${{ inputs.build }}/*
+        if-no-files-found: error
+        retention-days: 7
