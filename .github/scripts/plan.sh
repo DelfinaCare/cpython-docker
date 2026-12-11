@@ -6,7 +6,8 @@
 #   pythons=[{"minor":"3.14","version":"3.14.10","sha256":"...",
 #             "build":"default"|"ft","freethreaded":"false"|"true","flavor":""|"-ft"}, ...]
 #   merges=[{<python fields>,"variant":"shell","suffix":"-ft-shell"}, ...]
-#   builds={"include":[{<python fields>,"platform":"linux/amd64","arch":"amd64",
+#   builds={"include":[{"minor":"3.14","version":"3.14.10","sha256":"...",
+#                       "platform":"linux/amd64","arch":"amd64",
 #                       "runner":"ubuntu-24.04"}, ...]}
 #   matrix={"include":[{<python fields>,"variant":"release"|"shell",
 #                       "suffix":""|"-shell"|"-ft"|"-ft-shell",
@@ -18,9 +19,10 @@
 # -ft (its `flavor`). Each of those is published as the shell-less release
 # image and as the -shell image (RUNTIME_VARIANT). `suffix` is the whole tag
 # suffix: flavor, then variant. `matrix` has one entry per variant (the Test
-# workflow); `builds` has one per CPython version x build x platform (the
-# Release workflow, which builds both variants in one job so the -shell image
-# reuses the release image's exact layers).
+# workflow); `builds` has one per CPython version x platform (the Release
+# workflow, which builds both builds and both variants in one job, so the
+# -shell image reuses the release image's exact layers and the free-threaded
+# build reuses the default build's dependency layers).
 #
 # Each platform builds natively on its own runner (no QEMU).
 set -euo pipefail
@@ -53,9 +55,9 @@ matrix=$(jq -c --argjson pythons "$pythons" '
 merges=$(jq -c '[.include | group_by([.minor, .build, .variant])[] | .[0]
   | del(.target, .platform, .arch, .runner)]' <<<"$matrix")
 
-# One entry per CPython version x build x platform (both variants).
-builds=$(jq -c '{include: [.include[] | select(.variant == "release")
-  | del(.variant, .target, .suffix)]}' <<<"$matrix")
+# One entry per CPython version x platform (both builds, both variants).
+builds=$(jq -c '{include: [.include[] | select(.variant == "release" and .build == "default")
+  | del(.variant, .target, .suffix, .build, .freethreaded, .flavor)]}' <<<"$matrix")
 
 echo "pythons=$pythons"
 echo "merges=$merges"

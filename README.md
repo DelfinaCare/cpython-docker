@@ -326,12 +326,15 @@ General > Releases). Publishing then locks the release's tag and assets:
 the tag can't be moved or deleted, and its name can't be reused. The
 `release` job warns if a release it published isn't immutable.
 
-For each CPython version in `docker-bake.hcl`, each build (default and
-free-threaded), and each platform, a job on a native runner (`ubuntu-24.04`
-for amd64, `ubuntu-24.04-arm` for arm64; no QEMU) does the following:
+For each CPython version in `docker-bake.hcl` and each platform, a job on a
+native runner (`ubuntu-24.04` for amd64, `ubuntu-24.04-arm` for arm64; no
+QEMU) does the following, first for the default build and then for the
+free-threaded build:
 
-1. Builds the runtime image with `--no-cache --pull` and no cache import, and
-   pushes it **by digest only** to a staging package,
+1. Builds the runtime image with `--no-cache --pull` and no cache import
+   (the free-threaded build instead reuses the layers the default build just
+   produced in this job, and nothing else, so only its CPython and pip stages
+   are built), and pushes it **by digest only** to a staging package,
    `ghcr.io/<owner>/<repo>-staging`. It carries BuildKit provenance (`mode=max`)
    and SBOM attestations.
 2. Builds the `-shell` image in the same job, on top of the layers step 1
@@ -343,6 +346,11 @@ for amd64, `ubuntu-24.04-arm` for arm64; no QEMU) does the following:
 4. Generates SPDX and CycloneDX SBOMs of both pushed images with Syft
    (`+sbom-cataloger`, so the per-library SBOMs embedded in the image are
    included).
+
+Finally it checks that the two builds' release images have the same layers
+below CPython's: every C library layer is the same blob in the default and
+`-ft` images. (The steps for one build are in
+`.github/actions/build-flavor`.)
 
 Once every platform of a version and build has passed, `merge` combines the
 per-platform images into one multi-arch image in the staging package,
@@ -370,8 +378,9 @@ other layer is shared with the release image:
 | `ghcr.io/<owner>/<repo>:3.14.10-shell` | latest release of 3.14.10 (moves) |
 | `ghcr.io/<owner>/<repo>:3.14-shell` | latest release of 3.14 (moves) |
 
-Each version is also built [free-threaded](#free-threaded-builds), in its own
-job, and published with `-ft` after the version, in both variants:
+Each version is also built [free-threaded](#free-threaded-builds), in the same
+job and on the same dependency layers, and published with `-ft` after the
+version, in both variants:
 
 | Tag | Meaning |
 |-----|---------|

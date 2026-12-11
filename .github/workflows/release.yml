@@ -9,10 +9,11 @@
 #            this commit, named v<UTC date> (e.g. v2026.10.29), or
 #            v2026.10.29-1, -2, ... if that day already has a release
 #   plan     reads the CPython versions and platforms from docker-bake.hcl
-#   build    one job per CPython version x build (default or free-threaded)
-#            x platform, each on a native runner (no QEMU): build the release
-#            image with no cache and the -shell image on top of it, push both
-#            by digest to the staging package, test, SBOM
+#   build    one job per CPython version x platform, each on a native runner
+#            (no QEMU): build the default release image with no cache and
+#            the -shell image on top of it, then the free-threaded ones on the
+#            same dependency layers; push all four by digest to the staging
+#            package, test, SBOM
 #   merge    one job per CPython version x build x variant: combine the
 #            per-platform images into one multi-arch image in the staging
 #            package, tagged 3.14.10-<release> (or 3.14.10-shell-<release>,
@@ -158,10 +159,17 @@ jobs:
           echo "image=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_OUTPUT"
           echo "staging=ghcr.io/${GITHUB_REPOSITORY,,}-staging" >> "$GITHUB_OUTPUT"
 
+  # One job per CPython version x platform, building both builds on the same
+  # builder: the default build first, with no cache, then the free-threaded
+  # build, which reuses the default build's dependency layers from this job
+  # (and nothing else), so both images share every layer but CPython's and
+  # pip's. Each build pushes its release and -shell images by digest to the
+  # staging package, tests them and generates their SBOMs
+  # (.github/actions/build-flavor).
   build:
     needs: [prepare, plan]
     if: needs.prepare.outputs.skip == 'false'
-    name: build ${{ matrix.version }}${{ matrix.flavor }} ${{ matrix.platform }}
+    name: build ${{ matrix.version }} ${{ matrix.platform }}
     runs-on: ${{ matrix.runner }}
     permissions:
       contents: read
@@ -186,171 +194,65 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      # The release image is built from scratch: no-cache, and no cache
-      # import of any kind. It's pushed to staging by digest only.
-      - name: Build and push release image by digest (no cache)
-        id: push-release
-        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
-        with:
-          context: .
-          target: runtime
-          platforms: ${{ matrix.platform }}
-          build-args: |
-            PYTHON_VERSION=${{ matrix.version }}
-            PYTHON_SHA256=${{ matrix.sha256 }}
-            PYTHON_FREETHREADED=${{ matrix.freethreaded }}
-            SOURCE_REPOSITORY=${{ github.server_url }}/${{ github.repository }}
-            SOURCE_REVISION=${{ github.sha }}
-          no-cache: true
-          pull: true
-          labels: |
-            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
-            org.opencontainers.image.revision=${{ github.sha }}
-            org.opencontainers.image.version=${{ matrix.version }}${{ matrix.flavor }}
-            org.opencontainers.image.title=python
-            org.opencontainers.image.description=CPython ${{ matrix.version }}${{ matrix.freethreaded == 'true' && ' (free-threaded)' || '' }} and its C libraries built from source on distroless
-          provenance: mode=max
-          sbom: true
-          outputs: type=image,name=${{ env.STAGING }},push-by-digest=true,name-canonical=true,push=true
-
-      # The -shell image is the release image plus one layer with /bin/sh.
-      # It's built in this job, without no-cache, so every layer below that
-      # one is the release image's, exactly as just pushed (the build isn't
-      # bit-for-bit reproducible, so a separate build would differ). The only
-      # cache available is the layers produced in this job; nothing is
-      # imported.
-      - name: Build and push -shell image by digest
-        id: push-shell
-        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
-        with:
-          context: .
-          target: runtime-shell
-          platforms: ${{ matrix.platform }}
-          build-args: |
-            PYTHON_VERSION=${{ matrix.version }}
-            PYTHON_SHA256=${{ matrix.sha256 }}
-            PYTHON_FREETHREADED=${{ matrix.freethreaded }}
-            SOURCE_REPOSITORY=${{ github.server_url }}/${{ github.repository }}
-            SOURCE_REVISION=${{ github.sha }}
-          labels: |
-            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
-            org.opencontainers.image.revision=${{ github.sha }}
-            org.opencontainers.image.version=${{ matrix.version }}${{ matrix.flavor }}-shell
-            org.opencontainers.image.title=python
-            org.opencontainers.image.description=CPython ${{ matrix.version }}${{ matrix.freethreaded == 'true' && ' (free-threaded)' || '' }} and its C libraries built from source on distroless, with /bin/sh (dash)
-          provenance: mode=max
-          sbom: true
-          outputs: type=image,name=${{ env.STAGING }},push-by-digest=true,name-canonical=true,push=true
-
-      # Fails the release if the -shell image isn't the release image plus
-      # exactly one layer.
-      - name: Check the -shell image extends the release image
-        env:
-          RELEASE: ${{ steps.push-release.outputs.digest }}
-          SHELL_IMAGE: ${{ steps.push-shell.outputs.digest }}
-          PLATFORM: ${{ matrix.platform }}
-        run: |
-          # The pushed digest is an index (image + attestation manifests);
-          # take the image manifest for this platform and list its layers.
-          layers() {
-            manifest=$(docker buildx imagetools inspect --raw "${STAGING}@$1" | jq -r --arg p "$PLATFORM" '
-              [.manifests[] | select(.platform.os + "/" + .platform.architecture == $p)][0].digest')
-            docker buildx imagetools inspect --raw "${STAGING}@${manifest}" | jq -c '[.layers[].digest]'
-          }
-          release=$(layers "$RELEASE")
-          shell=$(layers "$SHELL_IMAGE")
-          echo "release: $release"
-          echo "shell:   $shell"
-          jq -en --argjson r "$release" --argjson s "$shell" \
-            '($r | length) > 0 and ($s | length) == ($r | length) + 1 and $s[:($r | length)] == $r'
-
-      # Run the test stage on top of each image just built. The only cache
-      # they can use is the layers produced above, in this job, so they test
-      # exactly what was pushed.
-      - name: Test release image
-        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
-        with:
-          context: .
-          target: test
-          platforms: ${{ matrix.platform }}
-          build-args: |
-            PYTHON_VERSION=${{ matrix.version }}
-            PYTHON_SHA256=${{ matrix.sha256 }}
-            PYTHON_FREETHREADED=${{ matrix.freethreaded }}
-            RUNTIME_VARIANT=release
-            SOURCE_REPOSITORY=${{ github.server_url }}/${{ github.repository }}
-            SOURCE_REVISION=${{ github.sha }}
-          outputs: type=cacheonly
-
-      - name: Test -shell image
-        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
-        with:
-          context: .
-          target: test
-          platforms: ${{ matrix.platform }}
-          build-args: |
-            PYTHON_VERSION=${{ matrix.version }}
-            PYTHON_SHA256=${{ matrix.sha256 }}
-            PYTHON_FREETHREADED=${{ matrix.freethreaded }}
-            RUNTIME_VARIANT=shell
-            SOURCE_REPOSITORY=${{ github.server_url }}/${{ github.repository }}
-            SOURCE_REVISION=${{ github.sha }}
-          outputs: type=cacheonly
-
       - id: syft
         uses: anchore/sbom-action/download-syft@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
         with:
           syft-version: ${{ env.SYFT_VERSION }}
 
-      # +sbom-cataloger also reads the per-library SBOMs embedded in the
-      # image (/usr/local/share/sbom), which carry each library's exact CPE.
-      - name: SBOMs
+      # The default build is built from scratch: no-cache, and no cache
+      # import of any kind.
+      - name: Default build
+        id: default
+        uses: ./.github/actions/build-flavor
+        with:
+          staging: ${{ env.STAGING }}
+          minor: ${{ matrix.minor }}
+          version: ${{ matrix.version }}
+          sha256: ${{ matrix.sha256 }}
+          build: default
+          freethreaded: "false"
+          flavor: ""
+          platform: ${{ matrix.platform }}
+          arch: ${{ matrix.arch }}
+          no-cache: "true"
+          syft: ${{ steps.syft.outputs.cmd }}
+
+      # The free-threaded build only differs in the CPython stage (and pip,
+      # on top of it); every other stage is a cache hit on the layers the
+      # default build just produced.
+      - name: Free-threaded build
+        id: ft
+        uses: ./.github/actions/build-flavor
+        with:
+          staging: ${{ env.STAGING }}
+          minor: ${{ matrix.minor }}
+          version: ${{ matrix.version }}
+          sha256: ${{ matrix.sha256 }}
+          build: ft
+          freethreaded: "true"
+          flavor: -ft
+          platform: ${{ matrix.platform }}
+          arch: ${{ matrix.arch }}
+          no-cache: "false"
+          syft: ${{ steps.syft.outputs.cmd }}
+
+      # Fails the release if the two builds' release images don't share
+      # every dependency layer. The last four layers are CPython, pip, the
+      # licenses README and ld.so.cache; every layer below them must be the
+      # same blob in both images.
+      - name: Check both builds share their dependency layers
         env:
-          SYFT: ${{ steps.syft.outputs.cmd }}
-          RELEASE: ${{ steps.push-release.outputs.digest }}
-          SHELL_IMAGE: ${{ steps.push-shell.outputs.digest }}
+          DEFAULT: ${{ steps.default.outputs.release }}
+          FT: ${{ steps.ft.outputs.release }}
           PLATFORM: ${{ matrix.platform }}
-          NAME: python-${{ matrix.version }}${{ matrix.flavor }}
-          ARCH: ${{ matrix.arch }}
         run: |
-          mkdir -p sbom
-          scan() {  # scan DIGEST OUTPUT-NAME
-            "$SYFT" scan "registry:${STAGING}@$1" --platform "$PLATFORM" \
-              --select-catalogers +sbom-cataloger \
-              -o "spdx-json=sbom/$2.spdx.json" \
-              -o "cyclonedx-json=sbom/$2.cdx.json"
-          }
-          scan "$RELEASE" "${NAME}-${ARCH}"
-          scan "$SHELL_IMAGE" "${NAME}-shell-${ARCH}"
-
-      - name: Record digests
-        env:
-          RELEASE: ${{ steps.push-release.outputs.digest }}
-          SHELL_IMAGE: ${{ steps.push-shell.outputs.digest }}
-        run: |
-          mkdir -p digests/release digests/shell
-          touch "digests/release/${RELEASE#sha256:}" "digests/shell/${SHELL_IMAGE#sha256:}"
-
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: digests-${{ matrix.build }}-release-${{ matrix.minor }}-${{ matrix.arch }}
-          path: digests/release/*
-          if-no-files-found: error
-          retention-days: 7
-
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: digests-${{ matrix.build }}-shell-${{ matrix.minor }}-${{ matrix.arch }}
-          path: digests/shell/*
-          if-no-files-found: error
-          retention-days: 7
-
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: sbom-${{ matrix.build }}-${{ matrix.minor }}-${{ matrix.arch }}
-          path: sbom/*
-          if-no-files-found: error
-          retention-days: 7
+          default=$(bash .github/scripts/layers.sh "${STAGING}@${DEFAULT}" "$PLATFORM")
+          ft=$(bash .github/scripts/layers.sh "${STAGING}@${FT}" "$PLATFORM")
+          echo "default: $default"
+          echo "ft:      $ft"
+          jq -en --argjson d "$default" --argjson f "$ft" '
+            ($d | length) > 4 and ($f | length) == ($d | length)
+            and $d[:-4] == $f[:-4] and $d[-4] != $f[-4]'
 
   merge:
     needs: [prepare, plan, build]
