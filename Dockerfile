@@ -27,7 +27,7 @@
 ARG BUILD_IMAGE=debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
 # RUNTIME_IMAGE: glibc + /etc basics, no shell, no OpenSSL. Bump the digest to
 # pick up glibc security fixes.
-ARG RUNTIME_IMAGE=gcr.io/distroless/base-nossl-debian13@sha256:f21fdfe4ede467d9ea8a6caaec1f8381ea4502243a3e8bb1c43df80c6fbaaeae
+ARG RUNTIME_IMAGE=gcr.io/distroless/base-nossl-debian13@sha256:aab9cf53da97798026be648b5437aedac7ea65ef03cdc43b2a5f362e07f4f603
 # RUNTIME_VARIANT: "release" (no shell) or "shell" (the release image plus one
 # layer with Debian's dash as /bin/sh). Only the test stage reads it;
 # the images themselves are the runtime and runtime-shell targets.
@@ -48,8 +48,8 @@ ARG TARGETARCH
 
 # ---- CPython ----------------------------------------------------------------
 # Final releases only (the download URL is /ftp/python/<version>/).
-ARG PYTHON_VERSION=3.14.10
-ARG PYTHON_SHA256=de414a57119abef52784d8993e341d53aed635fc2b05c2607d9f98a2c5b72032
+ARG PYTHON_VERSION=3.14.11
+ARG PYTHON_SHA256=700b6544c39dab58dcde2d9358e77a3408995aa1bf9fa6eb51105432fe4e6335
 # PGO + LTO. Builds take several times longer, but the interpreter is ~10-20%
 # faster. Set to "false" for quick iteration.
 ARG PYTHON_OPTIMIZE=true
@@ -57,12 +57,12 @@ ARG PYTHON_OPTIMIZE=true
 ARG PYTHON_CONFIGURE_EXTRA=""
 
 # ---- pip (installed from the wheel, independent of the CPython build) -------
-ARG PIP_VERSION=26.3
-ARG PIP_SHA256=f3b60b20ffaadd4415ed7957212a38ac63fa4c5fa375bd0f4a797777940fad13
+ARG PIP_VERSION=26.3.1
+ARG PIP_SHA256=5a08f47025d7d2502ca1434017098ba9ad26ab253cbfde8065aa4accc0d22afb
 
 # ---- CA certificates (Mozilla bundle, as published by curl.se) --------------
-ARG CACERT_DATE=2026-11-05
-ARG CACERT_SHA256=427c064216761a1e72a8b30f0d954d08cb6e4435a82091fb865afd20c8497285
+ARG CACERT_DATE=2026-12-03
+ARG CACERT_SHA256=e356a5219f234da64b8589947e3a6f1ed9fc0906358c8d354d804bf3c0ff2f12
 
 # ---- C library dependencies -------------------------------------------------
 ARG OPENSSL_VERSION=3.5.10
@@ -71,17 +71,17 @@ ARG ZLIB_VERSION=1.4
 ARG ZLIB_SHA256=02dd159783677a749c04adbdd02b55b8a2bcc7e054f51b76b549199a916ad584
 ARG BZIP2_VERSION=1.0.8
 ARG BZIP2_SHA256=ab5a03176ee106d3f0fa90e381da478ddae405918153cca248e682cd0c4a2269
-ARG XZ_VERSION=5.8.4
-ARG XZ_SHA256=4ce24038fd4221e0d13bc1a2de7a4db56e90b92b3bf75321f6c14be73f65de4b
+ARG XZ_VERSION=5.8.5
+ARG XZ_SHA256=753b33d20371fc0765e202763ef7771000b255fcb0b73951cf8c2baa86be47d2
 ARG ZSTD_VERSION=1.6.0
 ARG ZSTD_SHA256=2ba599ae2a257976278e7e71e998433a387bfd18aa7b78678229fd5d84f5e9b8
-ARG LIBFFI_VERSION=3.8.2
-ARG LIBFFI_SHA256=a699fda2b090c4b46cb79cf60c4dacfce480eb05742c0de66acf3af174a47f92
+ARG LIBFFI_VERSION=3.8.3
+ARG LIBFFI_SHA256=ec4eced49619165c5a18a66b00a0a501250e74eb1b0e7b6547c8beabf95a98e2
 # SQLite tarballs are named by an encoded version (3.54.1 -> 3540100) and live
 # under a per-year directory.
-ARG SQLITE_VERSION=3540100
+ARG SQLITE_VERSION=3550000
 ARG SQLITE_YEAR=2026
-ARG SQLITE_SHA256=926ef8d3eab93fbf6e06011901273eec076b25594a4e1cdadd50c987f4f6d64e
+ARG SQLITE_SHA256=1d9c4569215c99f8e8e1c4a8aa405a89105de45bb1ce010a6bfba9dfa74049e8
 ARG EXPAT_VERSION=2.11.0
 ARG EXPAT_SHA256=61e7614b602201c28a189dafee78f5bceaee192bbde46a930752ff09cf5542fa
 ARG MPDECIMAL_VERSION=4.0.1
