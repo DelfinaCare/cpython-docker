@@ -202,8 +202,8 @@ and the xz key 2027-02-10.
 
 * `--verify-pins` re-downloads everything currently pinned. It checks the
   bytes against the pinned sha256 and every signature and checksum above,
-  plus the readline patches' signatures and that the base-image digests
-  still resolve. It exits 1 on any failure, **including a signature it
+  plus the readline patches' signatures, that the base-image digests still
+  resolve, and that they carry the same glibc. It exits 1 on any failure, **including a signature it
   couldn't check** because `gpg`/`gpgv` or `sigstore` is missing. Run it on
   every PR that touches the `Dockerfile`, `docker-bake.hcl`, `patches/` or
   `keys/`: it catches a version or sha256 edited by hand without the
@@ -276,9 +276,14 @@ Rules of thumb for each library:
   but `libc-bin` (ldconfig, the C.UTF-8 locale) comes from `BUILD_IMAGE`,
   and `tests/check_metadata.py` fails if their versions differ. distroless
   rebuilds as soon as Debian publishes a glibc fix, while `debian:trixie-slim`
-  can take days to follow, so an update that moves only `RUNTIME_IMAGE` past
-  a glibc fix fails CI until a `BUILD_IMAGE` digest with the same glibc
-  exists. (`base-nossl` without a
+  can take days to follow. `scripts/update-deps.py` therefore updates the two
+  together: `BUILD_IMAGE` moves to the newest digest, and `RUNTIME_IMAGE` to
+  the newest distroless build whose `libc6` matches it on every platform
+  (it reads both images' dpkg databases from the registry). A newer
+  `RUNTIME_IMAGE` waits, with a note in the report, until `debian:trixie-slim`
+  catches up, and a pin that doesn't match is moved back to one that does.
+  `--verify-pins` (and so CI) fails if the pinned digests' glibc differ.
+  (`base-nossl` without a
   suffix currently points at `base-nossl-debian13`; the explicit tag keeps
   it from silently moving to a new release.)
 

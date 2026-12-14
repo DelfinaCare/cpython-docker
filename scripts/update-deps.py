@@ -20,6 +20,9 @@ Version policy:
     are reported, not adopted.
   * CPython is updated within each minor version listed in docker-bake.hcl;
     a new final minor release is reported, not added.
+  * BUILD_IMAGE moves to the newest digest of its tag. RUNTIME_IMAGE moves
+    to the newest digest whose glibc matches BUILD_IMAGE's on every platform
+    (see base_image_plan); a newer one waits until BUILD_IMAGE catches up.
   * Everything else moves to the newest stable release.
 
 Requires Python 3.9+ and git. Signature checks need gpg and gpgv, and, for
@@ -35,6 +38,7 @@ import concurrent.futures
 import dataclasses
 import hashlib
 import importlib.util
+import io
 import json
 import lzma
 import os
@@ -42,9 +46,12 @@ import re
 import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
+import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -146,6 +153,7 @@ class Release:
     gpg: tuple = ()                  # (trust project, signature url[, "xz"])
     sigstore: tuple = ()             # (bundle url, identity, issuer)
     image: str = ""                  # base images: name:tag@digest
+    glibc_with: str = ""             # base images: name@digest whose glibc it must match
 
 
 @dataclasses.dataclass
@@ -157,20 +165,38 @@ class Dep:
     display: object                  # (version) -> str, for the report
 
 
-def build_deps(args, bake_entries, trust):
+def build_deps(args, bake_entries, trust, platforms, move_build):
     """The dependency table. Versions are the values of the *_VERSION ARGs."""
     deps = []
 
     def add(name, current, latest, release, display=lambda v: v):
         deps.append(Dep(name, current, latest, release, display))
 
-    # Base images: the "version" is the digest.
+    # Base images: the "version" is the digest. They're chosen together, so
+    # that both carry the same glibc (base_image_plan); move_build is false
+    # when BUILD_IMAGE isn't being updated, so RUNTIME_IMAGE follows its pin.
+    plan_lock, plan = threading.Lock(), {}
+
+    def base_plan():
+        with plan_lock:
+            if not plan:
+                plan.update(base_image_plan(args, platforms, move_build))
+            return plan
+
+    def build_image():
+        """The build image RUNTIME_IMAGE's glibc must match: the planned one
+        when updating, the pinned one when verifying."""
+        if plan:
+            return f"{args['BUILD_IMAGE'].split('@')[0]}@{plan['BUILD_IMAGE'][0]}"
+        return args["BUILD_IMAGE"]
+
     for name, arg in (("base-build-image", "BUILD_IMAGE"), ("base-runtime-image", "RUNTIME_IMAGE")):
         image, digest = args[arg].split("@")
         add(name, digest,
-            lambda image=image: (registry_digest(image), ""),
-            lambda d, image=image, arg=arg: Release(args={arg: f"{image}@{d}"},
-                                                    image=f"{image}@{d}"),
+            lambda arg=arg: base_plan()[arg],
+            lambda d, image=image, arg=arg: Release(
+                args={arg: f"{image}@{d}"}, image=f"{image}@{d}",
+                glibc_with=build_image() if arg == "RUNTIME_IMAGE" else ""),
             lambda d: d[7:19])
 
     def openssl_latest():
@@ -384,16 +410,56 @@ MANIFEST_TYPES = ", ".join([
     "application/vnd.docker.distribution.manifest.v2+json"])
 
 
-def registry_digest(image, reference=None):
-    """Digest of image (name[:tag]), or of `reference` (a tag or digest) in its repo."""
+def registry_repo(image):
+    """(registry, repository, tag) of image (name[:tag][@digest])."""
+    image = image.split("@", 1)[0]
     name, tag = image.rsplit(":", 1) if ":" in image.rsplit("/", 1)[-1] else (image, "latest")
     first = name.split("/", 1)[0]
     if "." in first or ":" in first:
         registry, repo = name.split("/", 1)
     else:
         registry, repo = "registry-1.docker.io", name if "/" in name else f"library/{name}"
-    url = f"https://{registry}/v2/{repo}/manifests/{reference or tag}"
-    status, hdrs, _ = http(url, "HEAD", {"Accept": MANIFEST_TYPES})
+    return registry, repo, tag
+
+
+_registry_tokens = {}
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
+_no_redirect = urllib.request.build_opener(_NoRedirect)
+
+
+def registry_request(image, path, method="GET", accept=MANIFEST_TYPES):
+    """(headers, body) of https://<registry>/v2/<repo>/<path> for image's
+    repository, authenticating with a bearer token as the registry asks. Blob
+    redirects are followed without the registry's credentials."""
+    registry, repo, _ = registry_repo(image)
+    url = f"https://{registry}/v2/{repo}/{path}"
+
+    def call(token):
+        headers = {"Accept": accept} if accept else {}
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
+        if method != "GET":
+            return http(url, method, headers)
+        req = urllib.request.Request(url, headers={"User-Agent": "update-deps", **headers})
+        try:
+            with _no_redirect.open(req, timeout=120) as r:
+                return r.status, r.headers, r.read()
+        except urllib.error.HTTPError as e:
+            if e.code in (301, 302, 303, 307, 308) and e.headers.get("Location"):
+                status, hdrs, body = http(urllib.parse.urljoin(url, e.headers["Location"]))
+                return status, hdrs, body
+            if e.code == 401:
+                return e.code, e.headers, b""
+            return http(url, method, headers)  # retries rate limits and server errors
+
+    key = (registry, repo)
+    status, hdrs, body = call(_registry_tokens.get(key))
     if status == 401:  # bearer token, as the registry describes it
         params = dict(re.findall(r'(\w+)="([^"]*)"', hdrs.get("WWW-Authenticate", "")))
         token_url = (f"{params['realm']}?service={params.get('service', '')}"
@@ -404,16 +470,153 @@ def registry_digest(image, reference=None):
         if registry == "registry-1.docker.io" and os.environ.get("DOCKERHUB_TOKEN"):
             cred = f"{os.environ.get('DOCKERHUB_USERNAME', '')}:{os.environ['DOCKERHUB_TOKEN']}"
             auth = {"Authorization": "Basic " + base64.b64encode(cred.encode()).decode()}
-        status, _, body = http(token_url, headers=auth)
+        status, _, tbody = http(token_url, headers=auth)
         if status != 200:
             raise RuntimeError(f"GET {token_url}: HTTP {status}")
-        token = json.loads(body)
-        token = token.get("token") or token.get("access_token")
-        status, hdrs, _ = http(url, "HEAD", {"Accept": MANIFEST_TYPES,
-                                             "Authorization": f"Bearer {token}"})
-    if status != 200 or not hdrs.get("Docker-Content-Digest"):
-        raise RuntimeError(f"HEAD {url}: HTTP {status}")
+        token = json.loads(tbody)
+        _registry_tokens[key] = token.get("token") or token.get("access_token")
+        status, hdrs, body = call(_registry_tokens[key])
+    if status != 200:
+        raise RuntimeError(f"{method} {url}: HTTP {status}")
+    return hdrs, body
+
+
+def registry_digest(image, reference=None):
+    """Digest of image (name[:tag]), or of `reference` (a tag or digest) in its repo."""
+    hdrs, _ = registry_request(image, f"manifests/{reference or registry_repo(image)[2]}", "HEAD")
+    if not hdrs.get("Docker-Content-Digest"):
+        raise RuntimeError(f"{image}: the registry returned no digest for {reference or 'its tag'}")
     return hdrs["Docker-Content-Digest"]
+
+
+# --- glibc of the base images ----------------------------------------------------
+# libc6 comes from RUNTIME_IMAGE but libc-bin from BUILD_IMAGE, and
+# tests/check_metadata.py fails unless both carry the same Debian glibc build
+# (see the Dockerfile). The base images are therefore updated together: the
+# runtime only moves to a digest whose glibc matches the build image's.
+
+_glibc_cache = {}
+_glibc_lock = threading.Lock()
+
+
+def _dpkg_version(text, package):
+    for stanza in re.split(r"\n\s*\n", text):
+        if re.search(rf"^Package: {re.escape(package)}$", stanza, re.M):
+            if m := re.search(r"^Version: (\S+)$", stanza, re.M):
+                return m.group(1)
+    return None
+
+
+def image_glibc(image, digest, platforms):
+    """{platform: libc6 version} of image@digest, read from the dpkg database
+    in its layers (/var/lib/dpkg/status, or status.d/ as distroless has it)."""
+    key = (image.split("@")[0], digest, tuple(platforms))
+    with _glibc_lock:
+        if key in _glibc_cache:
+            return _glibc_cache[key]
+    _, body = registry_request(image, f"manifests/{digest}")
+    index = json.loads(body)
+    found = {}
+    for platform in platforms:
+        os_, arch = platform.split("/")[:2]
+        if "manifests" in index:
+            ms = [m for m in index["manifests"]
+                  if m.get("platform", {}).get("os") == os_
+                  and m.get("platform", {}).get("architecture") == arch]
+            if not ms:
+                raise RuntimeError(f"{image}@{digest[:19]}: no {platform} image")
+            _, body = registry_request(image, f"manifests/{ms[0]['digest']}")
+            manifest = json.loads(body)
+        else:
+            manifest = index
+        version = None
+        for layer in reversed(manifest["layers"]):  # the top layer wins
+            if not layer["mediaType"].endswith(("tar.gzip", "tar+gzip", ".tar")):
+                raise RuntimeError(f"{image}: can't read a {layer['mediaType']} layer")
+            _, blob = registry_request(image, f"blobs/{layer['digest']}", accept=None)
+            if hashlib.sha256(blob).hexdigest() != layer["digest"].split(":", 1)[1]:
+                raise RuntimeError(f"{image}: layer {layer['digest'][:19]} doesn't match its digest")
+            with tarfile.open(fileobj=io.BytesIO(blob)) as tar:
+                for member in tar:
+                    name = member.name.lstrip("./")
+                    if member.isfile() and (name == "var/lib/dpkg/status" or
+                                            name.startswith("var/lib/dpkg/status.d/")):
+                        text = tar.extractfile(member).read().decode("utf-8", "replace")
+                        version = _dpkg_version(text, "libc6") or version
+            if version:
+                break
+        if not version:
+            raise RuntimeError(f"{image}@{digest[:19]}: no libc6 in its {platform} dpkg database")
+        found[platform] = version
+    with _glibc_lock:
+        _glibc_cache[key] = found
+    return found
+
+
+def glibc_label(versions):
+    return ", ".join(sorted(set(versions.values())))
+
+
+def registry_history(image, pinned, limit=20):
+    """Digests image's tag has pointed to, newest first (at most `limit`),
+    with `pinned` among them.
+
+    Only gcr.io lists them (each manifest in tags/list, with its tags and
+    upload time); elsewhere this is just the tag's digest and `pinned`. A
+    digest belongs to the tag's history if it carries a tag of the same form
+    as one of the tag's current digest, ignoring commit hashes: distroless
+    tags each build with its commit, so `nonroot-<commit>` builds aren't
+    mistaken for `<commit>` ones."""
+    latest = registry_digest(image)
+    try:
+        _, body = registry_request(image, "tags/list", accept="application/json")
+        manifests = json.loads(body).get("manifest") or {}
+    except Exception:
+        manifests = {}
+    if latest not in manifests or pinned not in manifests:
+        return list(dict.fromkeys([latest, pinned]))
+
+    def forms(tags):
+        return {re.sub(r"[0-9a-f]{40}([0-9a-f]{24})?", "<hash>", t) for t in tags}
+    want = forms(manifests[latest].get("tag", [])) - {"update-available-<hash>"}
+    history = [d for d, m in manifests.items() if forms(m.get("tag", [])) & want]
+    history.sort(key=lambda d: int(manifests[d].get("timeUploadedMs", 0)), reverse=True)
+    history = list(dict.fromkeys([latest] + history[:limit]))
+    return history if pinned in history else history + [pinned]
+
+
+def base_image_plan(args, platforms, move_build):
+    """{ARG: (digest, note)} for BUILD_IMAGE and RUNTIME_IMAGE: the newest
+    build image (if it's being updated) and the newest runtime image with the
+    same glibc on every platform. The runtime image only moves back to an
+    older digest when the pinned one doesn't match: the pin is in the history,
+    so a matching pin is always found first."""
+    b_image, b_pin = args["BUILD_IMAGE"].split("@")
+    r_image, r_pin = args["RUNTIME_IMAGE"].split("@")
+    b_latest = registry_digest(b_image) if move_build else b_pin
+    runtimes = registry_history(r_image, r_pin)
+    for b in dict.fromkeys([b_latest, b_pin]):
+        want = image_glibc(b_image, b, platforms)
+        for r in runtimes:
+            if image_glibc(r_image, r, platforms) == want:
+                b_note = r_note = ""
+                if b != b_latest:
+                    b_note = (f"held back: newest {b_latest[7:19]} has glibc "
+                              f"{glibc_label(image_glibc(b_image, b_latest, platforms))}, "
+                              f"which no RUNTIME_IMAGE has yet")
+                if runtimes.index(r) > runtimes.index(r_pin):
+                    r_note = (f"moved back to match BUILD_IMAGE's glibc "
+                              f"{glibc_label(want)}; pinned {r_pin[7:19]} has "
+                              f"{glibc_label(image_glibc(r_image, r_pin, platforms))}")
+                elif r != runtimes[0]:
+                    r_note = (f"held back: newest {runtimes[0][7:19]} has glibc "
+                              f"{glibc_label(image_glibc(r_image, runtimes[0], platforms))}, "
+                              f"BUILD_IMAGE has {glibc_label(want)}")
+                return {"BUILD_IMAGE": (b, b_note), "RUNTIME_IMAGE": (r, r_note)}
+    raise RuntimeError(
+        f"none of the {len(runtimes)} newest RUNTIME_IMAGEs has BUILD_IMAGE's glibc "
+        f"({glibc_label(image_glibc(b_image, b_pin, platforms))}); "
+        f"pinned RUNTIME_IMAGE has {glibc_label(image_glibc(r_image, r_pin, platforms))}")
 
 
 # --- Signature verification --------------------------------------------------------
@@ -666,7 +869,9 @@ def main():
         bake = f.read()
     args = read_args(dockerfile)
     bake_entries = {m["minor"]: m for m in BAKE_ENTRY.finditer(bake)}
-    deps = build_deps(args, bake_entries, trust)
+    platforms = re.findall(r'"([^"]+)"', re.search(r"platforms\s*=\s*\[([^\]]*)\]", bake)[1])
+    move_build = (not only or "base-build-image" in only) and "base-build-image" not in skip
+    deps = build_deps(args, bake_entries, trust, platforms, move_build)
     names = [d.name for d in deps] + ["readline-patches"]
     if unknown := (only | skip) - set(names):
         ap.error(f"unknown dependencies: {', '.join(sorted(unknown))} (known: {', '.join(names)})")
@@ -683,10 +888,18 @@ def main():
             if rel.image:
                 # When updating, the digest just came from the registry. When
                 # verifying pins, check the pinned digest still resolves there.
+                image, digest = rel.image.split("@")
                 if opts.verify_pins:
-                    image, digest = rel.image.split("@")
                     registry_digest(image, digest)
-                return "", ["registry digest"], []
+                evidence = ["registry digest"]
+                if rel.glibc_with:
+                    mine = image_glibc(image, digest, platforms)
+                    theirs = image_glibc(*rel.glibc_with.split("@"), platforms)
+                    if mine != theirs:
+                        raise RuntimeError(f"glibc {glibc_label(mine)}, but BUILD_IMAGE has "
+                                           f"{glibc_label(theirs)} (see the Dockerfile)")
+                    evidence.append(f"glibc {glibc_label(mine)} = BUILD_IMAGE's")
+                return "", evidence, []
             data = fetch(rel.url)
             sha = hashlib.sha256(data).hexdigest()
             if pinned_sha and sha != pinned_sha:
